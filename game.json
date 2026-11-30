@@ -1,0 +1,19 @@
+{
+  "title": "Christmas Crisis",
+  "exe_name": "xmascrisis",
+  "tv": "pal",
+  "modules": [
+    {
+      "file": "auto",
+      "base": "0x100000",
+      "extra_entries": [],
+      "a5_table": "auto"
+    },
+    {
+      "file": "cdi_xmas",
+      "base": "0x102000",
+      "extra_entries": [],
+      "a5_table": "auto"
+    }
+  ]
+}

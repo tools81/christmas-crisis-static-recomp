@@ -1,0 +1,16 @@
+# disc image and data extracted from it
+rom/
+extracted/
+# build output
+build/
+run/
+*.exe
+saves/
+*.log
+cmp/
+# generated from the disc image (the game's own code): never committed
+gen/
+# packaging output and local configuration
+dist/
+xmascrisis.ini
+__pycache__/
