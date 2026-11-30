@@ -106,6 +106,7 @@ class Gen:
         self.mod = an.mod
         self.insns = an.insns
         self.entries = set(an.funcs) | set(an.labels)
+        self.hooks = getattr(an, 'hooks', {})
         self.build_funcs()
         self.liveness()
 
@@ -252,7 +253,15 @@ class Gen:
     def gen_func(self, f):
         out = []
         name = self.an.names.get(f.entry, '')
-        out.append('/* %s */\nuint32_t f_%06x(uint32_t pc) {\n' % (name, f.entry))
+        hook = self.hooks.get(f.entry)
+        if hook:
+            # game.json "hooks": the runtime's hook receives every entry into
+            # this function and calls orig_f_xxxxxx to run the original
+            out.append('uint32_t %s(uint32_t pc);\n' % hook)
+            out.append('uint32_t f_%06x(uint32_t pc) { return %s(pc); }\n' % (f.entry, hook))
+            out.append('/* %s */\nuint32_t orig_f_%06x(uint32_t pc) {\n' % (name, f.entry))
+        else:
+            out.append('/* %s */\nuint32_t f_%06x(uint32_t pc) {\n' % (name, f.entry))
         out.append('  uint32_t r_;\n  (void)r_;\n')
         labels = [a for a in f.addrs if a in self.entries or a == f.entry]
         out.append('  switch (pc) {\n')
@@ -1031,9 +1040,11 @@ def write_tables(outdir, mods):
     hi = max(g.an.code_hi for g, _, _, _ in mods)
     with open(os.path.join(outdir, 'recomp_funcs.h'), 'w') as o:
         o.write('/* generated */\n#pragma once\n#include <stdint.h>\n')
-        for _, _, _, fl in mods:
+        for g, _, _, fl in mods:
             for e in fl:
                 o.write('uint32_t f_%06x(uint32_t pc);\n' % e)
+                if e in g.hooks:
+                    o.write('uint32_t orig_f_%06x(uint32_t pc);\n' % e)
     with open(os.path.join(outdir, 'recomp_table.c'), 'w') as o:
         o.write('/* generated */\n#include "recomp.h"\n\n')
         o.write('const uint32_t recomp_code_lo = 0x%x, recomp_code_hi = 0x%x;\n' % (lo, hi))
@@ -1082,6 +1093,7 @@ def write_config_header(outdir, cfg, analyses):
              '#define GAME_TITLE %s' % c_str(cfg['title']),
              '/* video standard: PAL = 625 lines / 50 Hz, NTSC = 525 lines / 60 Hz */',
              '#define GAME_PAL %d' % (1 if cfg['tv'] == 'pal' else 0),
+             '#define GAME_EXE_NAME %s' % c_str(cfg['exe_name']),
              '#define MAIN_MODULE %s' % c_str(config.module_file(main_m)),
              '#define MAIN_MODULE_BASE 0x%xu' % main_m['base'],
              '#define MAIN_USES_A5 %d' % (1 if analyses[0].uses_a5 else 0),
@@ -1110,6 +1122,7 @@ def main():
     total = nfiles = 0
     for k, m in enumerate(cfg['modules']):
         an = analyze_module(m)
+        an.hooks = m.get('hooks', {})
         analyses.append(an)
         g = Gen(an)
         tag = '%d_%s' % (k, ''.join(c if c.isalnum() else '_' for c in config.module_file(m)))

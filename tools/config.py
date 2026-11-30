@@ -44,6 +44,7 @@ def load():
             'base': _hex(m.get('base', '0x100000')),
             'extra_entries': [_hex(x) for x in m.get('extra_entries', [])],
             'a5_table': m.get('a5_table', 'auto'),
+            'hooks': {_hex(k): v for k, v in m.get('hooks', {}).items()},
         })
     if not mods:
         mods.append({'file': 'auto', 'base': 0x100000, 'extra_entries': [], 'a5_table': 'auto'})

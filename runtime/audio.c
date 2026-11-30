@@ -373,3 +373,35 @@ void audio_field_tick(void) {
 }
 
 void audio_shutdown(void) {}
+
+/* ---------------------------------------------------------------- save states */
+static void smplay_state(SState *s, SmPlay *p) {
+    SS(s, p->active); SS(s, p->id); SS(s, p->asy); SS(s, p->start); SS(s, p->pid);
+    uint32_t n = p->pcm ? (uint32_t)p->len * 2 : 0;
+    ss_array(s, (void **)&p->pcm, sizeof(int16_t), &n);
+    if (s->loading) p->len = (int)(n / 2);
+}
+
+void audio_state(SState *s) {
+    /* disc (ADPCM real-time) ring: only the queued samples */
+    int cnt = ring_count(&disc_ring);
+    SS(s, cnt);
+    if (s->loading) {
+        if (cnt < 0 || cnt >= disc_ring.cap) { s->fail = 1; return; }
+        disc_ring.rd = 0;
+        disc_ring.wr = cnt;
+        ss_bytes(s, disc_ring.buf, (size_t)cnt * 4);
+    } else {
+        for (int i = 0; i < cnt; i++) ss_bytes(s, disc_ring.buf + ((disc_ring.rd + i) % disc_ring.cap) * 2, 4);
+    }
+    SS(s, disc_rs);
+    SS(s, disc_st);
+    SS(s, sms);
+    smplay_state(s, &cur);
+    smplay_state(s, &nxt);
+    SS(s, sm_state);
+    SS(s, rendered);
+    SS(s, atten);
+    SS(s, mixn);
+    if (mixn > 0) ss_bytes(s, mixbuf, (size_t)mixn * 4);
+}

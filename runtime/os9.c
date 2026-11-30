@@ -41,6 +41,9 @@ static void heap_init(void) {
     free_list->size = HEAP_END - HEAP_BASE;
 }
 
+static uint32_t heap_hiwater = HEAP_BASE;
+uint32_t mem_high_water(void) { return heap_hiwater; }
+
 uint32_t mem_alloc(uint32_t size, uint32_t *actual) {
     size = (size + 15) & ~15u;
     if (size == 0) size = 16;
@@ -52,6 +55,7 @@ uint32_t mem_alloc(uint32_t size, uint32_t *actual) {
             b->size -= size;
             if (b->size == 0) { *pp = b->next; free(b); }
             memset(RAM + a, 0, size);
+            if (a + size > heap_hiwater) heap_hiwater = a + size;
             if (actual) *actual = size;
             return a;
         }
@@ -98,6 +102,9 @@ typedef struct {
     int mask;                       /* F$SigMask level + in-handler */
     Context saved[16];
     int nsaved;
+    int sleeping;                   /* inside F$Sleep (resumed by re-executing the trap) */
+    uint32_t sleep_pc;
+    int64_t sleep_until;
 } Proc;
 static Proc procs[MAXPROC];
 static Proc *cur;
@@ -142,6 +149,18 @@ int sig_deliver(void) {
     if (!sig_pending_count || sig_masked || !icpt_pc) return 0;
     uint32_t sig = sigq[0];
     memmove(sigq, sigq + 1, (--sig_pending_count) * sizeof(uint32_t));
+    /* A process parked on its F$Sleep trap (non-blocking sleep: the trap is
+       re-executed after each yield) is woken by the signal, as in OS-9: the
+       handler returns past the trap with the sleep finished.  Without this
+       the handler returned to the trap, which carried on sleeping, and
+       Christmas Crisis' snow() waited forever for a flag its own handler
+       had already set. */
+    if (cur->sleeping && m68k.pc == cur->sleep_pc - 4) {
+        cur->sleeping = 0;
+        m68k.pc = cur->sleep_pc;
+        D(0) = 0;
+        CF = 0;
+    }
     push_context(m68k.pc);
     D(1) = sig;
     A(6) = icpt_a6;
@@ -246,11 +265,18 @@ void sched_wait_event(void) {
 
 /* ------------------------------------------------------------ paths */
 enum { P_NONE, P_CONS, P_CD, P_NVR, P_VIDEO, P_PTR, P_AUDIO, P_NULL, P_KB, P_MV, P_MA };
+/* NVRAM files are held in memory (the player has 8 KB) and written through
+   to <saves>/nvr_<name> after every write; run-ahead frames never touch
+   the disk, and save states capture the open files. */
+#define NV_MAX 8192
 typedef struct {
     int type;
     int handle;          /* CDFM handle */
-    FILE *fp;            /* NVR host file */
+    int nv_open;         /* NVR file loaded in nv[] */
+    uint32_t nv_len, nv_pos;
     char name[128];
+    char nv_host[256];   /* host file, relative to g_data_dir */
+    uint8_t nv[NV_MAX];
 } Path;
 #define MAXPATH 32
 static Path paths[MAXPATH];
@@ -296,6 +322,16 @@ static uint32_t nvr_free_bytes(void) {
     return used >= NVR_SIZE ? 0 : (uint32_t)(NVR_SIZE - used);
 }
 
+static void nvr_flush(Path *P) {
+    if (g_ahead) return;     /* run-ahead frames are replayed for real later */
+    char hp[600];
+    snprintf(hp, sizeof hp, "%s/%s", g_data_dir, P->nv_host);
+    FILE *fp = fopen(hp, "wb");
+    if (!fp) return;
+    fwrite(P->nv, 1, P->nv_len, fp);
+    fclose(fp);
+}
+
 /* returns path number or -error */
 static int do_open(const char *pname, int mode, int create) {
     char lower[128];
@@ -316,9 +352,19 @@ static int do_open(const char *pname, int mode, int create) {
         if (!*f) { P->type = P_NVR; return p; }     /* directory itself */
         char hp[600];
         nvr_host_path(f, hp, sizeof hp);
-        if (create) P->fp = fopen(hp, "w+b");
-        else P->fp = fopen(hp, (mode & 2) ? "r+b" : "rb");
-        if (!P->fp) { P->type = P_NONE; return -E_PNNF_; }
+        snprintf(P->nv_host, sizeof P->nv_host, "nvr_%s", f);
+        if (create) {
+            P->nv_len = 0;
+            if (!g_ahead) { FILE *fp = fopen(hp, "wb"); if (fp) fclose(fp); }
+        } else {
+            FILE *fp = fopen(hp, "rb");
+            if (!fp) { P->type = P_NONE; return -E_PNNF_; }
+            P->nv_len = (uint32_t)fread(P->nv, 1, NV_MAX, fp);
+            fclose(fp);
+        }
+        (void)mode;
+        P->nv_open = 1;
+        P->nv_pos = 0;
         P->type = P_NVR;
         return p;
     }
@@ -336,6 +382,14 @@ static int do_open(const char *pname, int mode, int create) {
     }
     if (!strncmp(nm, "/nil", 4) || !strncmp(nm, "/term", 5) || !strncmp(nm, "/t1", 3)) {
         P->type = P_NULL;
+        return p;
+    }
+    if (!strcmp(nm, "/mv") || !strcmp(nm, "/mpv")) {    /* FMV cartridge: MPEG video */
+        P->type = P_MV;
+        return p;
+    }
+    if (!strcmp(nm, "/ma") || !strcmp(nm, "/mpa")) {    /* FMV cartridge: MPEG audio */
+        P->type = P_MA;
         return p;
     }
     if (!strncmp(nm, "/kb", 3)) {
@@ -418,6 +472,9 @@ static ModEntry *mod_load_from_disc(const char *name) {
 /* Set up a process for program module mb as the OS-9 kernel's F$Fork does:
    allocate static storage + stack + parameters, copy idata, apply irefs and
    load the initial registers into m68k. */
+static uint32_t main_a6;
+uint32_t os9_main_a6(void) { return main_a6; }
+
 static uint32_t create_process_state(uint32_t mb, int pid, uint32_t params, uint32_t paramsz,
                                      uint32_t extra_mem, int npaths) {
     uint32_t execoff = RL(mb + 0x30);
@@ -461,6 +518,7 @@ static uint32_t create_process_state(uint32_t mb, int pid, uint32_t params, uint
     A(5) = pa;
     A(6) = data + 0x8000;
     A(7) = A(5);
+    if (pid == 1) main_a6 = A(6);
     m68k.pc = mb + execoff;
     return data;
 }
@@ -711,23 +769,37 @@ uint32_t os9_syscall(uint32_t code, uint32_t next) {
         icpt_a6 = A(6);
         LOG("F$Icpt handler %06x a6=%06x", icpt_pc, icpt_a6);
         return ret_ok(next);
-    case 0x0A: { /* F$Sleep (clears the signal mask, as OS-9 does) */
-        uint32_t ticks = D(0);
-        sig_masked = 0;
-        int64_t until = ticks ? m68k.cyc + (int64_t)ticks * TICK_CYC : INT64_MAX;
-        while (m68k.cyc < until) {
-            if (sig_pending_count && !sig_masked && icpt_pc) {
-                D(0) = 0;
-                CF = 0;
-                m68k.pc = next;
-                sig_deliver();
-                return m68k.pc;
-            }
-            sched_wait_event();
-            if (until != INT64_MAX && m68k.cyc > until) break;
+    case 0x0A: { /* F$Sleep (clears the signal mask, as OS-9 does)
+           The call does not block inside the kernel: it advances time to the
+           next event and returns the trap's own address with a yield, so the
+           scheduler (and the frame loop: run-ahead, save states) runs with an
+           empty native call stack.  Re-executing the trap continues the sleep. */
+        if (!cur->sleeping || cur->sleep_pc != next) {
+            uint32_t ticks = D(0);
+            sig_masked = 0;
+            cur->sleeping = 1;
+            cur->sleep_pc = next;
+            cur->sleep_until = ticks ? m68k.cyc + (int64_t)ticks * TICK_CYC : INT64_MAX;
         }
-        D(0) = 0;
-        return ret_ok(next);
+        if (sig_pending_count && !sig_masked && icpt_pc) {
+            cur->sleeping = 0;
+            D(0) = 0;
+            CF = 0;
+            m68k.pc = next;
+            sig_deliver();
+            return m68k.pc;
+        }
+        if (m68k.cyc >= cur->sleep_until) {
+            cur->sleeping = 0;
+            D(0) = 0;
+            return ret_ok(next);
+        }
+        {
+            int64_t t = m68k.cyc_limit < cur->sleep_until ? m68k.cyc_limit : cur->sleep_until;
+            if (m68k.cyc < t) m68k.cyc = t;
+        }
+        m68k.yield = 1;
+        return next - 4;
     }
     case 0x0C: /* F$ID */
         D(0) = 1;
@@ -835,7 +907,7 @@ uint32_t os9_syscall(uint32_t code, uint32_t next) {
         LOG("I$Delete '%s'", nm);
         if (!_strnicmp(nm, "/nvr/", 5)) {
             char hp[600]; nvr_host_path(nm + 5, hp, sizeof hp);
-            remove(hp);
+            if (!g_ahead) remove(hp);
             return ret_ok(next);
         }
         return ret_err(E_PNNF_, next);
@@ -852,8 +924,7 @@ uint32_t os9_syscall(uint32_t code, uint32_t next) {
         if (p >= MAXPATH || paths[p].type == P_NONE) return ret_err(E_BPNUM_, next);
         Path *P = &paths[p];
         if (P->type == P_CD) cdfm_close(P->handle);
-        if (P->type == P_NVR && P->fp) fclose(P->fp);
-        if (p >= 3) memset(P, 0, sizeof *P);
+        if (p >= 3) { P->type = P_NONE; P->nv_open = 0; }
         return ret_ok(next);
     }
     case 0x88: { /* I$Seek */
@@ -861,7 +932,7 @@ uint32_t os9_syscall(uint32_t code, uint32_t next) {
         if (p >= MAXPATH) return ret_err(E_BPNUM_, next);
         Path *P = &paths[p];
         if (P->type == P_CD) { cdfm_seek(P->handle, D(1)); return ret_ok(next); }
-        if (P->type == P_NVR && P->fp) { fseek(P->fp, (long)D(1), SEEK_SET); return ret_ok(next); }
+        if (P->type == P_NVR && P->nv_open) { P->nv_pos = D(1) > NV_MAX ? NV_MAX : D(1); return ret_ok(next); }
         return ret_ok(next);
     }
     case 0x89: case 0x8B: { /* I$Read / I$ReadLn */
@@ -875,10 +946,10 @@ uint32_t os9_syscall(uint32_t code, uint32_t next) {
             D(1) = got;
             return ret_ok(next);
         }
-        if (P->type == P_NVR && P->fp) {
+        if (P->type == P_NVR && P->nv_open) {
             for (got = 0; got < n; got++) {
-                int c = fgetc(P->fp);
-                if (c == EOF) break;
+                if (P->nv_pos >= P->nv_len) break;
+                int c = P->nv[P->nv_pos++];
                 WB(A(0) + got, (uint32_t)c);
                 if (code == 0x8B && c == '\r') { got++; break; }
             }
@@ -893,14 +964,15 @@ uint32_t os9_syscall(uint32_t code, uint32_t next) {
         if (p >= MAXPATH || paths[p].type == P_NONE) return ret_err(E_BPNUM_, next);
         Path *P = &paths[p];
         uint32_t n = D(1);
-        if (P->type == P_NVR && P->fp) {
+        if (P->type == P_NVR && P->nv_open) {
             uint32_t k = 0;
-            for (; k < n; k++) {
+            for (; k < n && P->nv_pos < NV_MAX; k++) {
                 uint8_t c = RB(A(0) + k);
-                fputc(c, P->fp);
+                P->nv[P->nv_pos++] = c;
+                if (P->nv_pos > P->nv_len) P->nv_len = P->nv_pos;
                 if (code == 0x8C && c == '\r') { k++; break; }
             }
-            fflush(P->fp);
+            nvr_flush(P);
             D(1) = k;
             return ret_ok(next);
         }
@@ -949,16 +1021,10 @@ static uint32_t io_getstt(int p, uint32_t next) {
         e = cdfm_getstat(P->handle, fn);
         return e ? ret_err((uint32_t)e, next) : ret_ok(next);
     case P_NVR:
-        if (fn == 2 && P->fp) {
-            long cur = ftell(P->fp); fseek(P->fp, 0, SEEK_END);
-            D(2) = (uint32_t)ftell(P->fp); fseek(P->fp, cur, SEEK_SET);
-            return ret_ok(next);
-        }
-        if (fn == 5 && P->fp) { D(2) = (uint32_t)ftell(P->fp); return ret_ok(next); }
-        if (fn == 6 && P->fp) {
-            int c = fgetc(P->fp);
-            if (c == EOF) return ret_err(E_EOF_, next);
-            ungetc(c, P->fp);
+        if (fn == 2 && P->nv_open) { D(2) = P->nv_len; return ret_ok(next); }
+        if (fn == 5 && P->nv_open) { D(2) = P->nv_pos; return ret_ok(next); }
+        if (fn == 6 && P->nv_open) {
+            if (P->nv_pos >= P->nv_len) return ret_err(E_EOF_, next);
             return ret_ok(next);
         }
         if (fn == 0) { /* SS_Opt */
@@ -1023,4 +1089,52 @@ static uint32_t io_setstt(int p, uint32_t next) {
     default:
         return ret_ok(next);
     }
+}
+
+/* ------------------------------------------------------------ save states */
+void os9_state(SState *s) {
+    /* allocator free list */
+    uint32_t n = 0;
+    for (Block *b = free_list; b; b = b->next) n++;
+    SS(s, n);
+    if (s->loading) {
+        while (free_list) { Block *b = free_list; free_list = b->next; free(b); }
+        Block **pp = &free_list;
+        for (uint32_t i = 0; i < n && !s->fail; i++) {
+            Block *b = (Block *)calloc(1, sizeof(Block));
+            SS(s, b->addr);
+            SS(s, b->size);
+            *pp = b;
+            pp = &b->next;
+        }
+    } else {
+        for (Block *b = free_list; b; b = b->next) { SS(s, b->addr); SS(s, b->size); }
+    }
+    SS(s, heap_hiwater);
+    SS(s, main_a6);
+    SS(s, procs);
+    int ci = cur ? (int)(cur - procs) : 0;
+    SS(s, ci);
+    if (s->loading) cur = &procs[ci < 0 || ci >= MAXPROC ? 0 : ci];
+    SS(s, alarms);
+    SS(s, next_alarm_id);
+    SS(s, next_field);
+    SS(s, next_sector);
+    SS(s, field_period);
+    SS(s, sector_period);
+    for (int i = 0; i < MAXPATH; i++) {
+        Path *P = &paths[i];
+        SS(s, P->type);
+        if (P->type == P_NONE) continue;
+        SS(s, P->handle);
+        SS(s, P->nv_open);
+        SS(s, P->nv_len);
+        SS(s, P->nv_pos);
+        SS(s, P->name);
+        SS(s, P->nv_host);
+        if (P->nv_open) ss_bytes(s, P->nv, P->nv_len > NV_MAX ? NV_MAX : P->nv_len);
+    }
+    SS(s, mods);
+    SS(s, nmods);
+    ss_bytes(s, (void *)&child, sizeof child);
 }

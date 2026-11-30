@@ -109,8 +109,11 @@ uint32_t m68k_trap(int n, uint32_t func, uint32_t next) {
 }
 
 /* ---------------------------------------------------------------- run loop */
+static int run_depth;
+
 void cpu_run_until(volatile int *flag) {
     extern int g_interp_all;
+    run_depth++;
     while (!*flag) {
         uint32_t pc = m68k.pc;
         RecompFn f = g_interp_all ? NULL : lookup(&pc);
@@ -124,8 +127,12 @@ void cpu_run_until(volatile int *flag) {
         if (m68k.yield) {
             m68k.yield = 0;
             sched_service();
+            /* fields that end inside a nested run (F$Wait running a child)
+               are shown here; the top-level frame loop handles the rest */
+            if (run_depth > 1 && frame_field_pending()) frame_present_nested();
         }
     }
+    run_depth--;
 }
 
 void cpu_run(void) {

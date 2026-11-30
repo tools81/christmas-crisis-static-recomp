@@ -568,3 +568,203 @@ int fmv_setstat(int is_audio, uint32_t code) {
     return 0;
 }
 
+/* ---------------------------------------------------------------- save states
+   pl_mpeg objects are rebuilt on load: plain fields are copied, pointers are
+   stored as offsets into the blocks they point into. */
+static void buf_state(SState *s, plm_buffer_t **pb) {
+    int have = *pb != NULL;
+    SS(s, have);
+    if (!have) { if (s->loading) *pb = NULL; return; }
+    plm_buffer_t *b;
+    if (s->loading) b = *pb = plm_buffer_create_with_capacity(64 * 1024);
+    else b = *pb;
+    size_t cap = b->capacity;
+    SS(s, cap);
+    SS(s, b->bit_index); SS(s, b->length); SS(s, b->total_size);
+    SS(s, b->discard_read_bytes); SS(s, b->has_ended); SS(s, b->mode);
+    if (s->loading) {
+        if (cap < 16 || b->length > cap) { s->fail = 1; b->length = 0; return; }
+        uint8_t *nb = (uint8_t *)realloc(b->bytes, cap);
+        if (!nb) { s->fail = 1; return; }
+        b->bytes = nb;
+        b->capacity = cap;
+    }
+    ss_bytes(s, b->bytes, b->length);
+}
+
+static void packet_state(SState *s, plm_packet_t *p, plm_buffer_t *b) {
+    SS(s, p->type); SS(s, p->pts); SS(s, p->length);
+    int64_t off = (!s->loading && p->data && b) ? (int64_t)(p->data - b->bytes) : -1;
+    SS(s, off);
+    if (s->loading) p->data = (off >= 0 && b) ? b->bytes + off : NULL;
+}
+
+static void stream_state(SState *s, Stream *st) {
+    SS(s, st->ended);
+    SS(s, st->first_pts);
+    buf_state(s, &st->in);
+    int have = st->demux != NULL;
+    SS(s, have);
+    if (!have) { if (s->loading) st->demux = NULL; return; }
+    plm_demux_t *d;
+    if (s->loading) {
+        if (!st->in) { s->fail = 1; return; }
+        /* plm_demux_create() probes the buffer: let it see an empty one */
+        size_t keep_len = st->in->length, keep_bit = st->in->bit_index;
+        st->in->length = 0;
+        st->in->bit_index = 0;
+        d = st->demux = plm_demux_create(st->in, 0);
+        st->in->length = keep_len;
+        st->in->bit_index = keep_bit;
+    } else d = st->demux;
+    SS(s, d->system_clock_ref); SS(s, d->last_file_size); SS(s, d->last_decoded_pts);
+    SS(s, d->start_time); SS(s, d->duration); SS(s, d->start_code);
+    SS(s, d->has_pack_header); SS(s, d->has_system_header); SS(s, d->has_headers);
+    SS(s, d->num_audio_streams); SS(s, d->num_video_streams);
+    packet_state(s, &d->current_packet, st->in);
+    packet_state(s, &d->next_packet, st->in);
+}
+
+static size_t video_frames_size(plm_video_t *v) {
+    return ((size_t)v->luma_width * v->luma_height + 2 * (size_t)v->chroma_width * v->chroma_height) * 3;
+}
+
+static void frame_ptrs(SState *s, plm_video_t *v, plm_frame_t *f) {
+    int64_t o[3] = {-1, -1, -1};
+    if (!s->loading && v->frames_data) {
+        o[0] = f->y.data ? (int64_t)(f->y.data - v->frames_data) : -1;
+        o[1] = f->cr.data ? (int64_t)(f->cr.data - v->frames_data) : -1;
+        o[2] = f->cb.data ? (int64_t)(f->cb.data - v->frames_data) : -1;
+    }
+    ss_bytes(s, o, sizeof o);
+    if (s->loading) {
+        f->y.data = (o[0] >= 0 && v->frames_data) ? v->frames_data + o[0] : NULL;
+        f->cr.data = (o[1] >= 0 && v->frames_data) ? v->frames_data + o[1] : NULL;
+        f->cb.data = (o[2] >= 0 && v->frames_data) ? v->frames_data + o[2] : NULL;
+    }
+}
+
+/* the video decoder owns the elementary stream buffer; *pending may point at
+   one of its three frames */
+static void video_dec_state(SState *s, plm_video_t **pv, Stream *st, plm_frame_t **pending) {
+    int have = *pv != NULL;
+    SS(s, have);
+    if (!have) { if (s->loading) { *pv = NULL; *pending = NULL; } return; }
+    plm_buffer_t *es = s->loading ? NULL : (*pv)->buffer;
+    buf_state(s, &es);
+    plm_video_t *v;
+    if (s->loading) {
+        v = *pv = (plm_video_t *)calloc(1, sizeof(plm_video_t));
+        ss_bytes(s, v, sizeof *v);
+        v->buffer = es;
+        v->destroy_buffer_when_done = 1;
+        st->es = es;
+        v->frames_data = NULL;
+    } else {
+        v = *pv;
+        ss_bytes(s, v, sizeof *v);
+    }
+    int hasframes = s->loading ? 0 : (v->has_sequence_header && v->frames_data);
+    SS(s, hasframes);
+    if (hasframes) {
+        size_t n = video_frames_size(v);
+        if (s->loading) v->frames_data = (uint8_t *)malloc(n);
+        if (!v->frames_data) { s->fail = 1; v->has_sequence_header = 0; return; }
+        ss_bytes(s, v->frames_data, n);
+    } else if (s->loading) v->has_sequence_header = 0;
+    frame_ptrs(s, v, &v->frame_current);
+    frame_ptrs(s, v, &v->frame_forward);
+    frame_ptrs(s, v, &v->frame_backward);
+    int pi = -1;
+    if (!s->loading && *pending) {
+        if (*pending == &v->frame_current) pi = 0;
+        else if (*pending == &v->frame_forward) pi = 1;
+        else if (*pending == &v->frame_backward) pi = 2;
+    }
+    SS(s, pi);
+    if (s->loading)
+        *pending = pi == 0 ? &v->frame_current : pi == 1 ? &v->frame_forward : pi == 2 ? &v->frame_backward : NULL;
+}
+
+static void audio_dec_state(SState *s, plm_audio_t **pa, Stream *st) {
+    int have = *pa != NULL;
+    SS(s, have);
+    if (!have) { if (s->loading) *pa = NULL; return; }
+    plm_buffer_t *es = s->loading ? NULL : (*pa)->buffer;
+    buf_state(s, &es);
+    plm_audio_t *a;
+    int16_t alloc_idx[2][32];
+    if (!s->loading) {
+        a = *pa;
+        for (int c = 0; c < 2; c++)
+            for (int k = 0; k < 32; k++)
+                alloc_idx[c][k] = a->allocation[c][k] ? (int16_t)(a->allocation[c][k] - PLM_AUDIO_QUANT_TAB) : -1;
+        ss_bytes(s, a, sizeof *a);
+    } else {
+        a = *pa = (plm_audio_t *)calloc(1, sizeof(plm_audio_t));
+        ss_bytes(s, a, sizeof *a);
+        a->buffer = es;
+        a->destroy_buffer_when_done = 1;
+        st->es = es;
+    }
+    ss_bytes(s, alloc_idx, sizeof alloc_idx);
+    if (s->loading) {
+        int ntab = (int)(sizeof PLM_AUDIO_QUANT_TAB / sizeof PLM_AUDIO_QUANT_TAB[0]);
+        for (int c = 0; c < 2; c++)
+            for (int k = 0; k < 32; k++)
+                a->allocation[c][k] = (alloc_idx[c][k] >= 0 && alloc_idx[c][k] < ntab) ? &PLM_AUDIO_QUANT_TAB[alloc_idx[c][k]] : NULL;
+    }
+}
+
+void fmv_state(SState *s) {
+    if (s->loading) {
+        /* drop the current decoders; everything is rebuilt from the state */
+        mv_stop();
+        ma_stop();
+    }
+    SS(s, clk);
+    /* video: plain fields, then the objects behind the pointers */
+    {
+        uint32_t *pic = mv.pic;
+        if (s->loading) {
+            ss_bytes(s, &mv, sizeof mv);
+            memset(&mv.st, 0, sizeof mv.st);
+            mv.dec = NULL;
+            mv.pending = NULL;
+            mv.pic = pic;
+        } else ss_bytes(s, &mv, sizeof mv);
+        stream_state(s, &mv.st);
+        video_dec_state(s, &mv.dec, &mv.st, &mv.pending);
+        int havepic = s->loading ? 0 : (mv.have_pic && mv.pic);
+        SS(s, havepic);
+        if (havepic) {
+            if (mv.pic_w * mv.pic_h > PIC_MAXW * PIC_MAXH || mv.pic_w < 0 || mv.pic_h < 0) { s->fail = 1; return; }
+            if (!mv.pic) mv.pic = (uint32_t *)calloc(PIC_MAXW * PIC_MAXH, 4);
+            ss_bytes(s, mv.pic, (size_t)mv.pic_w * mv.pic_h * 4);
+        } else if (s->loading) mv.have_pic = 0;
+    }
+    /* audio */
+    {
+        int16_t *ring = ma.ring;
+        if (s->loading) {
+            ss_bytes(s, &ma, sizeof ma);
+            memset(&ma.st, 0, sizeof ma.st);
+            ma.dec = NULL;
+            ma.ring = ring;
+        } else ss_bytes(s, &ma, sizeof ma);
+        stream_state(s, &ma.st);
+        audio_dec_state(s, &ma.dec, &ma.st);
+        /* decoded samples waiting for output */
+        int cnt = aring_count();
+        SS(s, cnt);
+        if (s->loading) {
+            if (cnt < 0 || cnt >= ARING) { s->fail = 1; ma.rd = ma.wr = 0; return; }
+            ma.rd = 0;
+            ma.wr = cnt;
+            ss_bytes(s, ma.ring, (size_t)cnt * 4);
+        } else {
+            for (int i = 0; i < cnt; i++) ss_bytes(s, ma.ring + ((ma.rd + i) % ARING) * 2, 4);
+        }
+        SS(s, ma_more);
+    }
+}

@@ -164,6 +164,9 @@ class Analysis:
                 return
             if op == 'os9':
                 self.labels.add(nxt)
+                # a blocking call (F$Sleep) yields to the scheduler by returning
+                # its own address, so the trap itself must be an entry point
+                self.labels.add(a)
                 if i.extra == 0x09:
                     # F$Icpt: the intercept routine is usually loaded with lea x(pc),a0
                     for back in range(2, 24, 2):

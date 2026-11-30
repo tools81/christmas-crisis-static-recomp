@@ -253,3 +253,19 @@ int cdfm_getstat(int h, uint32_t code) {
     LOG("cdfm: unknown getstat %x", code);
     return E_UNKSVC;
 }
+
+/* ---------------------------------------------------------------- save states */
+void cdfm_state(SState *s) {
+    for (int i = 0; i < 16; i++) {
+        SS(s, hs[i].used);
+        SS(s, hs[i].pos);
+        /* the file as an index into the disc directory */
+        int fi = -1;
+        if (!s->loading && hs[i].used)
+            for (int k = 0; k < disc_num_files(); k++) if (disc_file(k) == hs[i].f) fi = k;
+        SS(s, fi);
+        if (s->loading) hs[i].f = (fi >= 0 && fi < disc_num_files()) ? disc_file(fi) : NULL;
+        if (s->loading && hs[i].used && !hs[i].f) s->fail = 1;
+    }
+    SS(s, play);
+}

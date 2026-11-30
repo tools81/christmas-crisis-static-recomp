@@ -241,3 +241,26 @@ field. The DCA (line) pointer is reloaded from DCP every field.
   the origin to the screen centre (384,280), sets the position to 0,0, reads
   the signed offset every frame and recentres. With the origin ignored, the
   position was clamped at 0 and Santa could only move right.
+
+### Non-blocking F$Sleep and signals
+
+* For run-ahead and save states, F$Sleep (from the Chaos Control port) does not
+  block in the kernel: it yields and returns its own trap address, and the trap
+  runs again after the yield. A signal delivered while a process is parked on
+  that trap must end the sleep (OS-9 wakes a sleeper on any signal). Otherwise
+  the handler returns to the trap, which keeps sleeping. Christmas Crisis'
+  `snow()` waits that way for a flag set by its own field handler.
+
+### Christmas Crisis display layout in play
+
+* Plane A: scenery, one buffer the size of the level; it scrolls by moving the
+  start address in its LCT at UCM line 30 (physical line 15).
+* Plane B: transparent sprite layer (colour 0), two buffers about 2000 lines
+  apart, each the size of the level, swapped every field (the game draws into
+  one and writes the other's start address); same scroll offset as plane A.
+* Lines 0-14 (HUD) come from the FCTs and do not scroll.
+* Sprite plotters: `plot_santa` (24x24 block copy to a6-30614), `plot_enemy`
+  (compiled sprite routine, destination at record+28, save-under at +40/+44),
+  `plot_snowball` (destination a6-30594), `plot_score` (destination
+  record+18). `plot_candy` draws into the scenery.
+* The game updates every field (50 Hz) during play.

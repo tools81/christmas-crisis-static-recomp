@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 #define RENDER_ASPECTS 4   /* 4:3 + blurred sides, 4:3, stretch, zoom */
-#define RENDER_FILTERS 4   /* sharp, smooth, CRT, nearest */
+#define RENDER_FILTERS 6   /* sharp, smooth, CRT, nearest, Cartoon HD, Cartoon HD+ */
 
 typedef struct {
     int aspect;

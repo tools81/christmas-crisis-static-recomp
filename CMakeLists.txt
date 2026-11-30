@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.19)
 project(cdi_recomp C)
 
+# static C runtime: the executable needs no Visual C++ redistributable
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 set(CMAKE_C_STANDARD 11)
 
 # executable name comes from game.json ("exe_name")

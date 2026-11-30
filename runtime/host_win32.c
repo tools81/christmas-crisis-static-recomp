@@ -7,6 +7,8 @@
 #include "runtime.h"
 #include "render.h"
 #include "game_config.h"
+#include "version.h"
+#include <stdarg.h>
 
 static int fullscreen;
 static void save_settings(void);
@@ -78,10 +80,10 @@ static void save_settings(void) {
 static void update_title(void) {
     char t[256];
     if (gpu_ok)
-        snprintf(t, sizeof t, GAME_TITLE "  [%s, %s]  F9 aspect, F10 filter, F11 fullscreen",
+        snprintf(t, sizeof t, GAME_TITLE " " APP_VERSION "  [%s, %s]  F9 aspect, F10 filter, F11 fullscreen",
                  render_aspect_name(render_settings.aspect), render_filter_name(render_settings.filter));
     else
-        snprintf(t, sizeof t, GAME_TITLE "  (GDI)");
+        snprintf(t, sizeof t, GAME_TITLE " " APP_VERSION "  (GDI)");
     SetWindowTextA(hwnd, t);
 }
 
@@ -100,11 +102,115 @@ void host_video_option(const char *opt, const char *val) {
     else if (!strcmp(opt, "--size") && val) sscanf(val, "%dx%d", &win_w, &win_h);
 }
 
+/* ---------------------------------------------------------------- hotkeys
+   F2-F7 presses are queued for the frame loop, which handles them between
+   fields (save states must be taken with the machine at rest). */
+static int hk_queue[16], hk_n;
+
+int host_take_hotkey(void) {
+    if (!hk_n) return 0;
+    int k = hk_queue[0];
+    memmove(hk_queue, hk_queue + 1, (size_t)(--hk_n) * sizeof hk_queue[0]);
+    return k;
+}
+
+const char *host_exe_dir(void);
+
+/* ---------------------------------------------------------------- on-screen messages
+   A line of text drawn over the picture for two seconds, rendered with GDI
+   into a small bitmap and blended into the frame buffer. */
+static char osd_text[128];
+static int osd_fields;
+
+void host_osd(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(osd_text, sizeof osd_text, fmt, ap);
+    va_end(ap);
+    osd_fields = 2 * FIELD_RATE;
+    LOG("%s", osd_text);
+}
+
+void host_osd_draw(uint32_t *fb, int w, int h) {
+    if (osd_fields <= 0) return;
+    osd_fields--;
+    enum { BW = 512, BH = 20 };
+    static HDC mdc;
+    static HBITMAP bmp;
+    static uint32_t *bits;
+    static HFONT font;
+    if (!mdc) {
+        mdc = CreateCompatibleDC(NULL);
+        BITMAPINFO bi = {0};
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = BW;
+        bi.bmiHeader.biHeight = -BH;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bmp = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+        SelectObject(mdc, bmp);
+        font = CreateFontA(16, 0, 0, 0, FW_BOLD, 0, 0, 0, ANSI_CHARSET, 0, 0, NONANTIALIASED_QUALITY, 0, "Arial");
+        SelectObject(mdc, font);
+        SetBkMode(mdc, TRANSPARENT);
+        SetTextColor(mdc, RGB(255, 255, 255));
+    }
+    if (!bits) return;
+    memset(bits, 0, BW * BH * 4);
+    TextOutA(mdc, 2, 1, osd_text, (int)strlen(osd_text));
+    GdiFlush();
+    /* the frame buffer is 768 x 240 and its lines are shown twice as tall
+       as its pixels are wide: take every other text row */
+    int x0 = 16, y0 = 8;
+    for (int y = 0; y < BH; y += 2) {
+        int fy = y0 + y / 2;
+        if (fy + 1 >= h) break;
+        for (int x = 0; x < BW; x++) {
+            if (!(bits[y * BW + x] & 0xFFFFFF) && !(bits[(y + 1) * BW + x] & 0xFFFFFF)) continue;
+            int fx = x0 + x;
+            if (fx + 2 >= w) break;
+            fb[(fy + 1) * w + fx + 2] = 0x000000;
+            fb[fy * w + fx] = 0xFFFF60;
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- mouse
+   The mouse drives the CD-i pointer with relative motion scaled so that it
+   moves one to one with the picture.  Clicking in the window confines the
+   (hidden) cursor to it until the window loses focus. */
+static int mouse_have_last, mouse_lx, mouse_ly;
+static int mouse_acc_x, mouse_acc_y;    /* client pixels moved since the last poll */
+static int mouse_l, mouse_r, mouse_clipped;
+
+static void mouse_clip(int on) {
+    if (on) {
+        RECT r;
+        GetClientRect(hwnd, &r);
+        MapWindowPoints(hwnd, NULL, (POINT *)&r, 2);
+        ClipCursor(&r);
+    } else ClipCursor(NULL);
+    mouse_clipped = on;
+}
+
+/* size of the picture in the client area (same rule as the presenter) */
+static void picture_size(double *pw, double *ph) {
+    RECT r;
+    GetClientRect(hwnd, &r);
+    double cw = r.right > 0 ? r.right : 1, ch = r.bottom > 0 ? r.bottom : 1;
+    double aspect = 4.0 / 3.0;
+    int mode = render_settings.aspect % RENDER_ASPECTS;
+    if (mode == 2) { *pw = cw; *ph = ch; }
+    else if (mode == 3) { *pw = cw; *ph = cw / aspect; if (*ph < ch) { *ph = ch; *pw = ch * aspect; } }
+    else if (cw / ch > aspect) { *ph = ch; *pw = ch * aspect; }
+    else { *pw = cw; *ph = cw / aspect; }
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CLOSE: input.quit = 1; return 0;
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         keys[w & 255] = 1;
+        if (w >= VK_F2 && w <= VK_F7 && !(l & (1 << 30)) && hk_n < 16) hk_queue[hk_n++] = (int)w;
         if (w == VK_ESCAPE) input.quit = 1;
         if (w == VK_F9) { render_settings.aspect = (render_settings.aspect + 1) % RENDER_ASPECTS; settings_changed(); }
         if (w == VK_F10) { render_settings.filter = (render_settings.filter + 1) % RENDER_FILTERS; settings_changed(); }
@@ -125,7 +231,25 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_KILLFOCUS:
         memset(keys, 0, sizeof keys);
+        mouse_l = mouse_r = 0;
+        mouse_have_last = 0;
+        if (mouse_clipped) mouse_clip(0);
         return 0;
+    case WM_MOUSEMOVE: {
+        int x = (short)LOWORD(l), y = (short)HIWORD(l);
+        if (mouse_have_last) { mouse_acc_x += x - mouse_lx; mouse_acc_y += y - mouse_ly; }
+        mouse_lx = x; mouse_ly = y; mouse_have_last = 1;
+        return 0;
+    }
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN:
+        if (!mouse_clipped) mouse_clip(1);
+        if (m == WM_LBUTTONDOWN) mouse_l = 1; else mouse_r = 1;
+        return 0;
+    case WM_LBUTTONUP: mouse_l = 0; return 0;
+    case WM_RBUTTONUP: mouse_r = 0; return 0;
+    case WM_SIZE: case WM_MOVE:
+        if (mouse_clipped) mouse_clip(1);
+        break;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -187,7 +311,7 @@ void host_sleep_until(double t) {
 int g_turbo;
 int g_fuzz;
 static double next_frame_time = -1;
-static unsigned long long frame_counter;
+static unsigned long long frame_counter, shown_count;
 int g_dump_frames;      /* write frames to BMP files (debug) */
 int g_max_frames;       /* exit after N fields (debug) */
 
@@ -205,13 +329,35 @@ static void dump_bmp(const uint32_t *fb, int w, int h, unsigned long long n) {
     fclose(f);
 }
 
-void host_present(const uint32_t *fb, int w, int h) {
+/* one emulated field was produced: count it, dump it, stop at --frames */
+void host_field(const uint32_t *fb, int w, int h) {
     frame_counter++;
     if (g_dump_frames && frame_counter % (unsigned)g_dump_frames == 0) dump_bmp(fb, w, h, frame_counter);
     if (g_max_frames && frame_counter >= (unsigned long long)g_max_frames) {
-        LOG("reached %d fields, exiting", g_max_frames);
+        LOG("reached %d fields, exiting (%llu pictures shown)", g_max_frames, shown_count);
         exit(0);
     }
+}
+
+int host_turbo(void) { return g_turbo; }
+
+/* --dump-interp N (debugging): in-between pictures of field N go to saves/ */
+void host_dump_picture(const uint32_t *fb, int w, int h, unsigned long long tag) { dump_bmp(fb, w, h, tag); }
+
+void host_present(const uint32_t *fb, int w, int h) {
+    host_field(fb, w, h);
+    host_show(fb, w, h);
+    /* pacing */
+    if (g_turbo || g_headless) return;
+    double now = host_time();
+    if (next_frame_time < 0 || now - next_frame_time > 0.25) next_frame_time = now;
+    next_frame_time += 1.0 / FIELD_RATE;
+    host_sleep_until(next_frame_time);
+}
+
+/* show a picture (no counting, no pacing) */
+void host_show(const uint32_t *fb, int w, int h) {
+    shown_count++;
     if (!g_headless && hwnd && gpu_ok && render_present(fb, w, h) != 0) {
         LOG("GPU present failed; falling back to GDI");
         gpu_ok = 0;
@@ -240,12 +386,6 @@ void host_present(const uint32_t *fb, int w, int h) {
         StretchDIBits(dc, dx, dy, dw, dh, 0, 0, w, h, fb, &bi, DIB_RGB_COLORS, SRCCOPY);
         ReleaseDC(hwnd, dc);
     }
-    /* pacing */
-    if (g_turbo || g_headless) return;
-    double now = host_time();
-    if (next_frame_time < 0 || now - next_frame_time > 0.25) next_frame_time = now;
-    next_frame_time += 1.0 / FIELD_RATE;
-    host_sleep_until(next_frame_time);
 }
 
 /* scripted input for automated testing: --script "field:key:dur,field:key:dur"
@@ -320,7 +460,21 @@ void host_poll(void) {
     input.b1 = keys['Z'] || keys[VK_SPACE] || keys['A'] || keys['C'] || keys[VK_RETURN];
     input.b2 = keys['X'] || keys[VK_CONTROL] || keys['S'] || keys['C'] || keys[VK_RETURN];
     input.b3 = 0;
-    if (!g_headless) gamepad_poll();
+    if (!g_headless) {
+        gamepad_poll();
+        /* mouse: client pixels -> pointer units (768 x 480 over the picture) */
+        static double fx, fy;
+        double pw, ph;
+        picture_size(&pw, &ph);
+        fx += mouse_acc_x * 768.0 / pw;
+        fy += mouse_acc_y * 480.0 / ph;
+        mouse_acc_x = mouse_acc_y = 0;
+        int ix = (int)fx, iy = (int)fy;
+        fx -= ix; fy -= iy;
+        input.dx += ix; input.dy += iy;
+        if (mouse_l) input.b1 = 1;
+        if (mouse_r) input.b2 = 1;
+    }
     g_turbo = keys[VK_TAB];
     if (g_fuzz) {
         /* random input held for random durations (robustness testing) */
@@ -408,6 +562,7 @@ static void wav_close(void) {
 }
 
 void host_audio_push(const int16_t *s, int frames) {
+    if (g_ahead) return;     /* run-ahead fields are silent */
     if (wavf) {
         fwrite(s, 4, (size_t)frames, wavf);
         wav_frames += frames;

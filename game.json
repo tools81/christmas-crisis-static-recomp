@@ -13,7 +13,14 @@
       "file": "cdi_xmas",
       "base": "0x102000",
       "extra_entries": [],
-      "a5_table": "auto"
+      "a5_table": "auto",
+      "hooks": {
+        "0x1125e4": "hook_plot_santa",
+        "0x1123a6": "hook_plot_enemy",
+        "0x110a9c": "hook_plot_snowball",
+        "0x110e9a": "hook_plot_score"
+      }
     }
-  ]
+  ],
+  "version": "1.0.0"
 }

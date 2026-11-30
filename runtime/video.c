@@ -55,7 +55,7 @@ typedef struct {
     int clut_bank;
 } Plane;
 
-static struct {
+typedef struct {
     uint32_t clut[256];
     uint32_t icm;           /* image coding methods ($C0) */
     uint32_t tcr;           /* transparency control ($C1) */
@@ -64,7 +64,8 @@ static struct {
     uint32_t matte[8];
     Plane p[2];
     int interrupts;         /* $60 hits this field */
-} vs;
+} Vs;
+static Vs vs;
 
 /* graphics cursor (16x16, 1 bpp) */
 static struct {
@@ -89,6 +90,8 @@ static void dc_write_lct(int id, int line, int col, uint32_t ins) {
     if (id <= 0 || id >= MAXLCT || !lcts[id].used) return;
     LCT *l = &lcts[id];
     if (line < 0 || line >= l->lines || col < 0 || col >= LCT_COLS) return;
+    /* a new start address for the sprite plane: the game swapped buffers */
+    if ((ins >> 24) == 0x40 && l->plane == 1) { void sprites_swap(uint32_t); sprites_swap(ins & 0xFFFFFF); }
     l->ins[line * LCT_COLS + col] = ins;
 }
 
@@ -239,6 +242,28 @@ int ucm_setstat(uint32_t code) {
         }
     }
     if (code == 0x59) return ptr_setstat(code);
+    if (code == 0x51) { /* SS_DM: drawmaps */
+        if (fn == 0) { /* DM_Creat d3 type, d4, d5 = bytes per line : lines, d6 */
+            uint32_t bpl = (D(5) >> 16) & 0xFFFF, lines = D(5) & 0xFFFF;
+            uint32_t size = bpl * lines;
+            if (size == 0) size = 0x30000;
+            uint32_t hdr = mem_alloc(32, NULL);
+            uint32_t pix = mem_alloc(size, NULL);
+            if (!hdr || !pix) return 0xCF;
+            WW(hdr + 0, D(3) & 0xFFFF);        /* type */
+            WW(hdr + 2, D(4) & 0xFFFF);
+            WL(hdr + 4, pix);                  /* pixel data: the game uses this */
+            WW(hdr + 8, bpl);
+            WW(hdr + 10, lines);
+            WL(hdr + 12, size);
+            A(0) = hdr;
+            LOG("DM_Creat type %x d4 %x %u x %u (d6 %x) -> %06x data %06x", D(3) & 0xFFFF, D(4) & 0xFFFF,
+                bpl, lines, D(6), hdr, pix);
+            return 0;
+        }
+        LOG("DM function %x not implemented", fn);
+        return 0;
+    }
     if (code == 0x52) { /* SS_GC: graphics cursor */
         switch (fn) {
         case 0: gc.hx = (int16_t)(D(3) >> 16); gc.hy = (int16_t)D(3); break;      /* GC_Pos */
@@ -254,8 +279,11 @@ int ucm_setstat(uint32_t code) {
             break;
         }
         case 4: gc.color = D(3); break;                                           /* GC_Col */
-        case 5: gc.ox = (int16_t)(D(3) >> 16); gc.oy = (int16_t)D(3); break;      /* GC_Org */
-        case 6: gc.blink = D(3) & 0xFFFF; break;                                  /* GC_Blnk */
+        /* Chaos Control passes a single word ($0070) to function 5 and x:y = 0
+           to function 6, so 5 is the blink rate and 6 the origin.  With them
+           the other way round the cursor was drawn 56 lines too low. */
+        case 5: gc.blink = D(3) & 0xFFFF; break;                                  /* GC_Blnk */
+        case 6: gc.ox = (int16_t)(D(3) >> 16); gc.oy = (int16_t)D(3); break;      /* GC_Org */
         }
         TRACE("GC fn %x d3=%08x", fn, D(3));
         return 0;
@@ -320,8 +348,9 @@ int ptr_setstat(uint32_t code) {
     return E_UNKSVC;
 }
 
+static int ob1, ob2;      /* button state at the last field */
+
 static void pointer_field(void) {
-    static int ob1, ob2;
     int moved = input.dx || input.dy;
     ptr_x += input.dx;
     ptr_y += input.dy;
@@ -339,6 +368,25 @@ static FORCEINLINE int clampi(int v, int lo, int hi) { return v < lo ? lo : v > 
 int g_dump_dcp = -1;            /* --dumpdcp N: log the display program of field N */
 static int dcp_line = -1;
 
+/* Re-rendering a field for sprite interpolation (sprites.c):
+   - ov_plane >= 0: that plane's pixel fetches in [ov_lo, ov_lo + ov_len)
+     read ov_buf instead of RAM (the sprite layer with sprites moved);
+   - ov_scroll[p]: added to every display start address that plane p loads
+     from a line control table (the scroll position between two fields).
+   field_lct_vsr[p] records the first start address plane p loaded from a
+   line control table in the last field (-1: none). */
+static int ov_plane = -1;
+static uint32_t ov_lo, ov_len;
+static const uint8_t *ov_buf;
+static int32_t ov_scroll[2];
+static int64_t field_lct_vsr[2] = {-1, -1}, cur_lct_vsr[2];
+static uint32_t *render_dst;        /* frame being drawn (video_fb normally) */
+
+static FORCEINLINE uint8_t fetch_px(int plane, uint32_t a) {
+    if (plane == ov_plane && a - ov_lo < ov_len) return ov_buf[a - ov_lo];
+    return RB(a);
+}
+
 static void exec_ins(int plane, uint32_t ins) {
     uint32_t op = ins >> 24, prm = ins & 0xFFFFFF;
     if (g_dump_dcp >= 0 && (int)field_count == g_dump_dcp && op != 0x10)
@@ -353,6 +401,10 @@ static void exec_ins(int plane, uint32_t ins) {
     case 0x10: break;
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
+        if (dcp_line >= 0) {
+            if (cur_lct_vsr[plane] < 0) cur_lct_vsr[plane] = prm;
+            prm = (prm + (uint32_t)ov_scroll[plane]) & 0xFFFFFF;
+        }
         P->vsr = prm; P->vsr_set = 1; break;
     case 0x60: case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67:
     case 0x68: case 0x69: case 0x6A: case 0x6B: case 0x6C: case 0x6D: case 0x6E: case 0x6F:
@@ -425,10 +477,10 @@ static void decode_line(int plane) {
         int maxx = dbl ? 384 : 384;   /* units: pixels (RL7) or pixel pairs (RL3) */
         int guard = 0;
         while (x < maxx && guard++ < 2000) {
-            uint8_t b = RB(a++);
+            uint8_t b = fetch_px(plane, a++);
             int run = 1;
             if (b & 0x80) {
-                run = RB(a++);
+                run = fetch_px(plane, a++);
                 if (run == 0) run = maxx - x;
             }
             for (int k = 0; k < run && x < maxx; k++, x++) {
@@ -449,13 +501,13 @@ static void decode_line(int plane) {
     case 1:
         if (plane == 0) { /* CLUT8 */
             for (int x = 0; x < 384; x++) {
-                uint32_t c = vs.clut[RB(a++)];
+                uint32_t c = vs.clut[fetch_px(plane, a++)];
                 L->rgb[x * 2] = L->rgb[x * 2 + 1] = c;
             }
         } else { /* RGB555: upper byte from plane A store (we use same addr scheme) */
             uint32_t aa = vs.p[0].vsr;
             for (int x = 0; x < 384; x++) {
-                uint8_t hi = RB(aa++), lo = RB(a++);
+                uint8_t hi = fetch_px(0, aa++), lo = fetch_px(plane, a++);
                 uint32_t v = ((uint32_t)hi << 8) | lo;
                 int r = ((v >> 10) & 31) * 8, g = ((v >> 5) & 31) * 8, bb = (v & 31) * 8;
                 L->rgb[x * 2] = L->rgb[x * 2 + 1] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bb;
@@ -465,14 +517,14 @@ static void decode_line(int plane) {
         break;
     case 3: case 4: /* CLUT7 */
         for (int x = 0; x < 384; x++) {
-            uint32_t c = vs.clut[(clut_base + (RB(a++) & 0x7F)) & 255];
+            uint32_t c = vs.clut[(clut_base + (fetch_px(plane, a++) & 0x7F)) & 255];
             L->rgb[x * 2] = L->rgb[x * 2 + 1] = c;
         }
         break;
     case 11: { /* CLUT4: 768 pixels from 384 bytes (double res) */
         int n = (bp == 1) ? 384 : 192;
         for (int x = 0; x < n; x++) {
-            uint8_t b = RB(a++);
+            uint8_t b = fetch_px(plane, a++);
             uint32_t c0 = vs.clut[(clut_base + (b >> 4)) & 255], c1 = vs.clut[(clut_base + (b & 15)) & 255];
             if (n == 384) { L->rgb[x * 2] = c0; L->rgb[x * 2 + 1] = c1; }
             else { L->rgb[x * 4] = L->rgb[x * 4 + 1] = c0; L->rgb[x * 4 + 2] = L->rgb[x * 4 + 3] = c1; }
@@ -483,7 +535,7 @@ static void decode_line(int plane) {
         int y = (P->dyuv_abs >> 16) & 255, u = (P->dyuv_abs >> 8) & 255, v = P->dyuv_abs & 255;
         int pu = u, pv = v;
         for (int x = 0; x < 384; x += 2) {
-            uint8_t b1 = RB(a++), b2 = RB(a++);
+            uint8_t b1 = fetch_px(plane, a++), b2 = fetch_px(plane, a++);
             int du = b1 >> 4, dy0 = b1 & 15, dv = b2 >> 4, dy1 = b2 & 15;
             int nu = (u + dyuv_q[du]) & 255, nv = (v + dyuv_q[dv]) & 255;
             int y0 = (y + dyuv_q[dy0]) & 255;
@@ -550,7 +602,7 @@ static FORCEINLINE void fmv_px(int x, int *r, int *g, int *b) {
 }
 
 static void compose_line(int y) {
-    uint32_t *out = video_fb + y * SCREEN_W;
+    uint32_t *out = render_dst + y * SCREEN_W;
     int ta = vs.tcr & 15, tb = (vs.tcr >> 8) & 15;
     int mix = !((vs.tcr >> 23) & 1);
     int b_front = (vs.porder & 7) == 1;
@@ -616,11 +668,11 @@ static void compose_line(int y) {
     }
 }
 
-static void draw_cursor(void) {
+static void draw_cursor_on(uint32_t *dst) {
     if (!gc.show) return;
     if (gc.blink) {
         int on = (gc.blink >> 8) & 0x7F, off = gc.blink & 0x7F;
-        if (off) {
+        if (off && on) {    /* an on-time of 0 (Chaos Control's $0070) means steady */
             unsigned period = 12u * (unsigned)(on + off);
             if (field_count % period >= 12u * (unsigned)on) {
                 if (!(gc.blink & 0x8000)) return;   /* normal blink: transparent when off */
@@ -644,11 +696,12 @@ static void draw_cursor(void) {
             if (!(bits & (0x8000 >> x))) continue;
             for (int r = 0; r < xs; r++) {
                 int sx = px + x * xs + r;
-                if (sx >= 0 && sx < SCREEN_W) video_fb[sy * SCREEN_W + sx] = col;
+                if (sx >= 0 && sx < SCREEN_W) dst[sy * SCREEN_W + sx] = col;
             }
         }
     }
 }
+static void draw_cursor(void) { draw_cursor_on(video_fb); }
 
 void video_init(void) {
     video_fb = (uint32_t *)calloc(SCREEN_W * SCREEN_LINES, 4);
@@ -658,17 +711,15 @@ void video_init(void) {
 
 int g_dump_ram = -1;            /* --dumpram N: write emulated RAM to saves/ram_N.bin at field N */
 
-void video_field(void) {
-    if (g_dump_ram >= 0 && (int)field_count == g_dump_ram) {
-        char p[600];
-        snprintf(p, sizeof p, "%s/ram_%u.bin", g_data_dir, field_count);
-        FILE *f = fopen(p, "wb");
-        if (f) { fwrite(RAM, 1, MEM_SIZE, f); fclose(f); }
-    }
-    pointer_field();
-    fmv_field();
-    vs.interrupts = 0;
+static int last_planes_on;
+/* Run the display program of one field (field control tables, then the
+   line control tables line by line) and compose the picture into dst, or
+   only fetch the lines when skip is set. */
+static void run_display(uint32_t *dst, int skip) {
+    render_dst = dst;
     int cur_lct[2] = {0, 0}, cur_line[2] = {0, 0};
+    dcp_line = -1;
+    cur_lct_vsr[0] = cur_lct_vsr[1] = -1;
     /* field control tables */
     for (int p = 0; p < 2; p++) {
         vs.p[p].vsr_set = 0;
@@ -680,7 +731,7 @@ void video_field(void) {
         cur_line[p] = f->lct_line;
     }
     int planes_on = (exec_fct[0] > 0) || (exec_fct[1] > 0);
-    dcp_line = -1;
+    last_planes_on = planes_on;
     for (int y = 0; y < SCREEN_LINES; y++) {
         dcp_line = y;
         for (int p = 0; p < 2; p++) {
@@ -704,21 +755,47 @@ void video_field(void) {
             cur_lct[p] = next_id;
             cur_line[p] = next_line;
         }
+        if (skip) {
+            /* a field that will not be shown (run-ahead): the display
+               program still runs and the lines are fetched (they move the
+               fetch address), but no pixels are composed */
+            if (planes_on) { decode_line(0); decode_line(1); }
+            continue;
+        }
         fmv_cur = fmv_line(y, fmv_buf) ? fmv_buf : NULL;
         if (planes_on) {
             decode_line(0);
             decode_line(1);
             compose_line(y);
         } else if (fmv_cur) {
-            uint32_t *out = video_fb + y * SCREEN_W;
+            uint32_t *out = render_dst + y * SCREEN_W;
             for (int x = 0; x < SCREEN_W; x++) {
                 uint32_t c = fmv_cur[x];
                 out[x] = to_host((c >> 16) & 255, (c >> 8) & 255, c & 255);
             }
         } else {
-            memset(video_fb + y * SCREEN_W, 0, SCREEN_W * 4);
+            memset(render_dst + y * SCREEN_W, 0, SCREEN_W * 4);
         }
     }
+}
+
+static Vs vs_field_start;          /* registers before the last field's tables ran */
+
+void video_field(void) {
+    if (g_dump_ram >= 0 && (int)field_count == g_dump_ram) {
+        char p[600];
+        snprintf(p, sizeof p, "%s/ram_%u.bin", g_data_dir, field_count);
+        FILE *f = fopen(p, "wb");
+        if (f) { fwrite(RAM, 1, MEM_SIZE, f); fclose(f); }
+    }
+    pointer_field();
+    fmv_field();
+    vs.interrupts = 0;
+    memcpy(&vs_field_start, &vs, sizeof vs);
+    run_display(video_fb, g_render_skip);
+    field_lct_vsr[0] = cur_lct_vsr[0];
+    field_lct_vsr[1] = cur_lct_vsr[1];
+    int planes_on = last_planes_on;
     /* video interrupts -> DC_SSig */
     int irq = vs.interrupts;
     if (irq == 0 && planes_on) irq = 0;
@@ -730,7 +807,59 @@ void video_field(void) {
         } else ssig_count--;
     }
     field_count++;
-    draw_cursor();
-    host_present(video_fb, SCREEN_W, SCREEN_LINES);
-    host_poll();
+    if (!g_render_skip) draw_cursor();
+    frame_field_done();     /* the frame loop presents it */
+}
+
+unsigned video_field_count(void) { return field_count; }
+
+/* first start address plane p loaded from a line control table in the last
+   field, or -1 */
+int64_t video_field_lct_vsr(int p) { return field_lct_vsr[p & 1]; }
+
+/* Render the last field again into dst with plane `plane` reading
+   [lo, lo + len) from buf and the line-table start addresses of planes A
+   and B moved by scroll_a / scroll_b.  Nothing the game can see changes. */
+void video_render_override(uint32_t *dst, int plane, uint32_t lo, uint32_t len, const uint8_t *buf,
+                           int32_t scroll_a, int32_t scroll_b) {
+    static Vs saved;
+    memcpy(&saved, &vs, sizeof vs);
+    memcpy(&vs, &vs_field_start, sizeof vs);
+    int64_t keep0 = cur_lct_vsr[0], keep1 = cur_lct_vsr[1];
+    ov_plane = plane; ov_lo = lo; ov_len = len; ov_buf = buf;
+    ov_scroll[0] = scroll_a; ov_scroll[1] = scroll_b;
+    run_display(dst, 0);
+    ov_plane = -1; ov_scroll[0] = ov_scroll[1] = 0;
+    cur_lct_vsr[0] = keep0; cur_lct_vsr[1] = keep1;
+    memcpy(&vs, &saved, sizeof vs);
+    draw_cursor_on(dst);
+}
+
+/* ---------------------------------------------------------------- save states */
+void video_state(SState *s) {
+    for (int i = 0; i < MAXFCT; i++) {
+        FCT *f = &fcts[i];
+        SS(s, f->used);
+        if (!f->used) { if (s->loading) { free(f->ins); f->ins = NULL; } continue; }
+        SS(s, f->plane); SS(s, f->len); SS(s, f->res); SS(s, f->lct); SS(s, f->lct_line);
+        uint32_t n = (uint32_t)f->len + 1;
+        ss_array(s, (void **)&f->ins, 4, &n);
+    }
+    for (int i = 0; i < MAXLCT; i++) {
+        LCT *l = &lcts[i];
+        SS(s, l->used);
+        if (!l->used) { if (s->loading) { free(l->ins); l->ins = NULL; } continue; }
+        SS(s, l->plane); SS(s, l->lines); SS(s, l->res);
+        uint32_t n = (uint32_t)l->lines * LCT_COLS;
+        ss_array(s, (void **)&l->ins, 4, &n);
+    }
+    SS(s, exec_fct);
+    SS(s, ssig_sig); SS(s, ssig_count); SS(s, ssig_pid);
+    SS(s, interlace);
+    SS(s, vs);
+    SS(s, gc);
+    SS(s, field_count);
+    SS(s, ptr_x); SS(s, ptr_y); SS(s, ptr_sig); SS(s, ptr_sig_pid);
+    SS(s, ptr_ox); SS(s, ptr_oy);
+    SS(s, ob1); SS(s, ob2);
 }
